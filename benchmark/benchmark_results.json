@@ -1,0 +1,13 @@
+{
+  "total_requests": 10000,
+  "successful": 10000,
+  "failed": 0,
+  "duration_seconds": 3.1465695,
+  "throughput_rps": 3178.064237894634,
+  "mean_latency_ms": 15.673081760000088,
+  "p50_latency_ms": 14.1889,
+  "p95_latency_ms": 16.7486,
+  "p99_latency_ms": 54.1312,
+  "min_latency_ms": 6.8180000000000005,
+  "max_latency_ms": 293.6626
+}

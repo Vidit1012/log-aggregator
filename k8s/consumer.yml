@@ -1,0 +1,62 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer
+  namespace: log-aggregator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: consumer
+  template:
+    metadata:
+      labels:
+        app: consumer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "2112"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: consumer
+          image: log-aggregator/consumer:latest
+          imagePullPolicy: Never
+          env:
+            - name: KAFKA_BROKER
+              value: "kafka:9092"
+            - name: KAFKA_TOPIC
+              value: "logs"
+            - name: KAFKA_GROUP
+              value: "log-consumer"
+            - name: API_PORT
+              value: "8081"
+            - name: METRICS_PORT
+              value: "2112"
+          ports:
+            - containerPort: 8081
+            - containerPort: 2112
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: consumer
+  namespace: log-aggregator
+spec:
+  selector:
+    app: consumer
+  ports:
+    - name: http
+      port: 8081
+      targetPort: 8081
+    - name: metrics
+      port: 2112
+      targetPort: 2112
