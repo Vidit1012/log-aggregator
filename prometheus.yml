@@ -9,3 +9,7 @@ scrape_configs:
   - job_name: log-consumer
     static_configs:
       - targets: ["consumer:2112"]
+
+  - job_name: log-indexer
+    static_configs:
+      - targets: ["indexer:8082"]

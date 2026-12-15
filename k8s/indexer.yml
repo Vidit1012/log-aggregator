@@ -1,0 +1,73 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: indexer
+  namespace: log-aggregator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: indexer
+  template:
+    metadata:
+      labels:
+        app: indexer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8082"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: indexer
+          image: log-aggregator/indexer:latest
+          imagePullPolicy: Never
+          env:
+            - name: KAFKA_BROKER
+              value: "kafka:9092"
+            - name: KAFKA_TOPIC
+              value: "logs"
+            - name: KAFKA_GROUP
+              value: "log-indexer"
+            - name: ES_ADDRESSES
+              value: "http://elasticsearch:9200"
+            - name: ES_INDEX
+              value: "logs"
+            - name: API_PORT
+              value: "8082"
+          ports:
+            - containerPort: 8082
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8082
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8082
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: indexer
+  namespace: log-aggregator
+spec:
+  type: NodePort
+  selector:
+    app: indexer
+  ports:
+    - port: 8082
+      targetPort: 8082
+      nodePort: 30082

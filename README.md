@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Distributed log ingestion and query service. Clients push structured log entries over gRPC; the server publishes them to Kafka. Two independent consumers read from Kafka — one maintains an in-memory store with a Prometheus metrics endpoint, the other exposes a REST query API. Built to explore high-throughput log pipelines with Go, gRPC, and Kafka.
+Distributed log ingestion and query service. Clients push structured log entries over gRPC; the server publishes them to Kafka. Three independent consumers read from Kafka: one maintains an in-memory store with a Prometheus metrics endpoint, one exposes a REST query API, and one indexes logs into Elasticsearch for full-text search. Built to explore high-throughput log pipelines with Go, gRPC, and Kafka.
 
 ## Architecture
 
@@ -14,21 +14,27 @@ gRPC clients
 │ gRPC Server │─────▶│ Kafka │
 └─────────────┘      └───┬───┘
                          │
-            ┌────────────┴────────────┐
-            ▼                         ▼
-    ┌──────────────┐         ┌──────────────┐
-    │   Consumer   │         │   REST API   │
-    │  in-memory   │         │  /logs query │
-    │  store +     │         │  /metrics    │
-    │  /metrics    │         └──────────────┘
-    └──────────────┘
+       ┌─────────────────┼─────────────────┐
+       ▼                 ▼                 ▼
+┌──────────────┐  ┌──────────────┐  ┌──────────────┐
+│   Consumer   │  │   REST API   │  │   Indexer    │
+│  in-memory   │  │  /logs query │  │  /search     │
+│  store +     │  │  /metrics    │  │  /metrics    │
+│  /metrics    │  └──────────────┘  └──────┬───────┘
+└──────────────┘                           │
+                                           ▼
+                                   ┌───────────────┐      ┌────────────┐
+                                   │ Elasticsearch │◀─────│ MCP server │
+                                   └───────────────┘      └────────────┘
 ```
 
 - **gRPC Server** — accepts `LogEntry` messages (service name, level, message, timestamp), produces to Kafka topic `logs`. Supports both unary (`SendLog`) and client-streaming (`SendLogStream`) RPCs.
 - **Kafka** — decouples ingestion from processing. Single topic, configurable partitions.
 - **Consumer** — reads from Kafka, stores entries in a thread-safe in-memory slice. Exposes `GET /logs` with service/level filters and Prometheus metrics on a separate port.
 - **REST API** — independent binary with its own Kafka consumer group. Provides the same `GET /logs` query interface plus `/metrics`. Horizontally scalable; each replica builds its own in-memory view.
-- **Prometheus** — scrapes `/metrics` from both the consumer and API. Tracks `logs_received_total`, `processing_duration_seconds` (p50/p95/p99), and `logs_in_store`.
+- **Indexer** — reads from Kafka in its own consumer group, bulk-writes logs to Elasticsearch, and exposes `GET /search` plus `/metrics`.
+- **Elasticsearch** — stores logs on disk and handles full-text search. The indexer and the [MCP server](#mcp-server-query-logs-from-ai-agents) both query it.
+- **Prometheus** — scrapes `/metrics` from the consumer, API and indexer. Tracks `logs_received_total`, `processing_duration_seconds` (p50/p95/p99), and `logs_in_store`.
 
 ## Tech Stack
 
@@ -37,6 +43,7 @@ gRPC clients
 | Language | Go 1.25 |
 | Transport | gRPC / Protocol Buffers |
 | Message broker | Apache Kafka (Confluent) |
+| Search | Elasticsearch 8.15 + `go-elasticsearch` |
 | Metrics | Prometheus + `prometheus/client_golang` |
 | Containers | Docker / docker-compose |
 | Orchestration | Kubernetes (minikube) |
@@ -55,6 +62,8 @@ docker-compose up --build
 | REST API | 8080 | `/logs`, `/metrics`, `/health` |
 | Consumer REST | 8081 | `/logs`, `/health` |
 | Consumer metrics | 2112 | `/metrics` |
+| Indexer | 8082 | `/search`, `/metrics`, `/health` |
+| Elasticsearch | 9200 | — |
 | Prometheus | 9090 | — |
 
 Query logs:
@@ -72,6 +81,7 @@ eval $(minikube docker-env)
 docker build -f Dockerfile.server  -t log-aggregator/server:latest  .
 docker build -f Dockerfile.consumer -t log-aggregator/consumer:latest .
 docker build -f Dockerfile.api     -t log-aggregator/api:latest     .
+docker build -f Dockerfile.indexer -t log-aggregator/indexer:latest .
 
 # Deploy
 kubectl apply -f k8s/
@@ -156,6 +166,44 @@ Key metrics:
 | `log_api_logs_in_store` | Gauge | Current in-memory entry count |
 | `log_api_http_request_duration_seconds` | Histogram | HTTP handler latency by path |
 
+## Elasticsearch and Indexer
+
+The consumer and REST API keep logs in memory. The [`indexer/`](indexer/) service copies the same Kafka topic into Elasticsearch, so logs are kept on disk and can be searched by message text.
+
+- **Batching.** Logs are written with the Elasticsearch `_bulk` API, every 200 logs or about every 2 seconds, whichever comes first.
+- **Startup.** The indexer waits up to 60s for Elasticsearch and creates the `logs` index if it is missing. A new consumer group starts from the earliest Kafka offset, so it also picks up logs sent before the indexer started.
+- **Duplicates.** The log ID is the document ID, so reading the same message twice overwrites the document instead of duplicating it.
+
+**`GET /search`** (port 8082) returns matches newest first. All parameters are optional:
+
+| Parameter | Description |
+|-----------|-------------|
+| `q` | Full-text match on the message |
+| `service`, `level` | Exact match, case-sensitive |
+| `from`, `to` | RFC 3339 time range, e.g. `2026-12-15T09:00:00Z` |
+| `limit` | Default 100, max 1000 |
+
+```sh
+curl "http://localhost:8082/search?q=timeout&service=payments&level=ERROR"
+```
+
+The response is `{"total": <match count>, "hits": [<log entries>]}`.
+
+**Configuration** (environment variables):
+
+| Variable | Default |
+|----------|---------|
+| `KAFKA_BROKER` | `localhost:9092` |
+| `KAFKA_TOPIC` | `logs` |
+| `KAFKA_GROUP` | `log-indexer` |
+| `ES_ADDRESSES` | `http://localhost:9200` (comma-separated) |
+| `ES_INDEX` | `logs` |
+| `API_PORT` | `8082` |
+| `INDEXER_BATCH_SIZE` | `200` |
+| `INDEXER_FLUSH_INTERVAL` | `2s` |
+
+Elasticsearch security is turned off in the docker-compose and Kubernetes configs. They are for local development only.
+
 ## Benchmark Results
 
 10,000 log entries sent via gRPC with 50 concurrent clients against a local docker-compose stack.
@@ -192,6 +240,9 @@ go test ./tests/ -v -timeout 120s
 | `TestFilterByServiceAndLevel` | Logs from 3 services → service and level filters return correct subsets |
 | `TestConcurrent1000NoLoss` | 1,000 concurrent sends → zero entries dropped |
 | `TestPrometheusMetricsUpdate` | After load, `/metrics` contains expected metric families with non-zero values |
+| `TestIndexedLogsAreFullTextSearchable` | A log sent over gRPC → found by message text through `/search` |
+| `TestSearchFiltersByServiceLevelAndTimeRange` | `/search` service, level and time filters return the correct logs |
+| `TestIndexerMetricsExposed` | Indexer `/metrics` contains the indexing and search metrics |
 
 ## MCP Server (query logs from AI agents)
 
@@ -219,7 +270,15 @@ claude mcp add log-aggregator -e ES_URL=http://localhost:9200 -- \
   /path/to/log-aggregator/mcp_server/.venv/bin/python /path/to/log-aggregator/mcp_server/server.py
 ```
 
-On Windows, use `.venv\Scripts\python.exe`. Run `claude mcp list` to check that it connected.
+On Windows (PowerShell):
+
+```powershell
+claude mcp add log-aggregator -e ES_URL=http://localhost:9200 '--' C:\path\to\log-aggregator\mcp_server\.venv\Scripts\python.exe C:\path\to\log-aggregator\mcp_server\server.py
+```
+
+The quotes matter: PowerShell removes a bare `--` when `claude` is a `.ps1` script (as with npm installs), so `claude` never sees where its own options end.
+
+Run `claude mcp list` to check that it connected.
 
 **Example prompts**
 - "Which services logged the most errors in the last hour?"
@@ -249,6 +308,10 @@ log-aggregator/
 │   └── metrics.go
 ├── api/                  # REST query API + Kafka consumer
 │   └── main.go
+├── indexer/              # Kafka consumer, Elasticsearch bulk indexer, search API
+│   ├── main.go
+│   ├── es.go
+│   └── metrics.go
 ├── proto/
 │   ├── logs.proto
 │   └── gen/              # Generated Go code (do not edit)
@@ -259,9 +322,12 @@ log-aggregator/
 │   ├── grpc-server.yml
 │   ├── consumer.yml
 │   ├── api.yml
+│   ├── elasticsearch.yml
+│   ├── indexer.yml
 │   └── prometheus.yml
 ├── tests/
-│   └── e2e_test.go
+│   ├── e2e_test.go
+│   └── es_search_test.go
 ├── benchmark/
 │   └── main.go
 ├── mcp_server/           # Python MCP server: log query tools for AI agents
@@ -271,6 +337,7 @@ log-aggregator/
 ├── Dockerfile.server
 ├── Dockerfile.consumer
 ├── Dockerfile.api
+├── Dockerfile.indexer
 ├── docker-compose.yml
 └── prometheus.yml        # Prometheus scrape config for docker-compose
 ```
