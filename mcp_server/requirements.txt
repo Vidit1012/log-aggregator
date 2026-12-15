@@ -1,0 +1,2 @@
+mcp==2.3.0
+elasticsearch>=8.15,<9  # 9.x clients refuse 8.x servers; docker-compose runs ES 8.15

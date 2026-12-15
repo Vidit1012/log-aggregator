@@ -193,6 +193,50 @@ go test ./tests/ -v -timeout 120s
 | `TestConcurrent1000NoLoss` | 1,000 concurrent sends → zero entries dropped |
 | `TestPrometheusMetricsUpdate` | After load, `/metrics` contains expected metric families with non-zero values |
 
+## MCP Server (query logs from AI agents)
+
+[`mcp_server/`](mcp_server/) is a small Python [MCP](https://modelcontextprotocol.io) server that lets AI coding agents such as Claude Code query the logs in Elasticsearch. It uses the official `mcp` Python SDK (`MCPServer`, called FastMCP before v2) and the official Elasticsearch client, and talks to the agent over stdio.
+
+| Tool | What it does |
+|------|--------------|
+| `search_logs` | Filter by service, level, time range and message text. Default 50 results, max 500. Default window is the last 24h |
+| `get_log_stats` | Log counts per service and level over a window. Default window is the last 1h |
+| `recent_errors` | Latest ERROR logs for one service. Default 10, max 50 |
+
+**Setup** (Python 3.11+; Elasticsearch must be running and fed by the indexer):
+
+```sh
+docker-compose up -d elasticsearch indexer
+cd mcp_server
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt        # Windows: .venv\Scripts\pip
+```
+
+**Register with Claude Code** (use absolute paths):
+
+```sh
+claude mcp add log-aggregator -e ES_URL=http://localhost:9200 -- \
+  /path/to/log-aggregator/mcp_server/.venv/bin/python /path/to/log-aggregator/mcp_server/server.py
+```
+
+On Windows, use `.venv\Scripts\python.exe`. Run `claude mcp list` to check that it connected.
+
+**Example prompts**
+- "Which services logged the most errors in the last hour?"
+- "Show me the latest errors from payments."
+- "Search auth logs for 'token' between 09:00 and 10:00 UTC today."
+
+**Test:** with Elasticsearch running, `python smoke_test.py` starts the server the same way Claude Code does. It checks each tool's happy path, rejection of bad input, a clear error when Elasticsearch is down, and a 5s timeout when Elasticsearch hangs. It uses its own throwaway index.
+
+**Design decisions**
+- **Read only.** The tools only run searches; there is no code path that writes or deletes. An agent reading logs while debugging should not be able to change the evidence. Each tool also carries the MCP `readOnlyHint` annotation, so clients know it is safe to call.
+- **Validation.** The limits, level values and required fields are part of each tool's input schema. The agent sees them before calling, and the SDK rejects bad values before any query runs. Time ranges must be ISO 8601 with a timezone, in order, not in the future, and at most 30 days long. Error messages say what to send instead.
+- **Timeouts.** Every Elasticsearch call has a 5s timeout and no retries, so a hung backend can't stall the agent. If Elasticsearch is down or slow, the tool returns an error message and the server keeps running.
+- **Limits.** Result caps (500 for search, 50 for errors) keep responses small enough for an agent's context window. `search_logs` also returns the total match count and a `truncated` flag, so the agent knows to narrow its query.
+- **Observability.** Each call writes one line to stderr with the tool name, duration and outcome. Stderr is used because stdout carries the MCP protocol.
+
+Built with [Claude Code](https://claude.com/claude-code) assistance.
+
 ## Project Structure
 
 ```
@@ -220,6 +264,10 @@ log-aggregator/
 │   └── e2e_test.go
 ├── benchmark/
 │   └── main.go
+├── mcp_server/           # Python MCP server: log query tools for AI agents
+│   ├── server.py
+│   ├── smoke_test.py
+│   └── requirements.txt
 ├── Dockerfile.server
 ├── Dockerfile.consumer
 ├── Dockerfile.api
