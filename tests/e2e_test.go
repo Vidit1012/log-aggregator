@@ -164,8 +164,12 @@ func TestFilterByServiceAndLevel(t *testing.T) {
 	}
 }
 
-// TestConcurrent1000NoLoss sends 1000 concurrent log entries and verifies none are lost.
+// TestConcurrent1000NoLoss sends 1000 concurrent log entries over one shared
+// gRPC connection and verifies none are lost.
 func TestConcurrent1000NoLoss(t *testing.T) {
+	client, closeFn := grpcClient(t)
+	defer closeFn()
+
 	service := fmt.Sprintf("concurrent-%d", time.Now().UnixNano())
 	ctx := context.Background()
 
@@ -177,9 +181,7 @@ func TestConcurrent1000NoLoss(t *testing.T) {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			c, close := grpcClient(t)
-			defer close()
-			_, err := c.SendLog(ctx, &pb.LogEntry{
+			_, err := client.SendLog(ctx, &pb.LogEntry{
 				ServiceName: service,
 				Level:       "DEBUG",
 				Message:     fmt.Sprintf("concurrent msg %d", n),
