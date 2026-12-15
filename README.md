@@ -223,7 +223,7 @@ Elasticsearch security is turned off in the docker-compose and Kubernetes config
 
 Run the benchmark yourself:
 ```sh
-go run ./benchmark/ -addr localhost:50051 -total 10000 -concurrency 50 -output benchmark_results.json
+go run ./benchmark/ -addr localhost:50051 -total 10000 -concurrency 50 -output benchmark/benchmark_results.json
 ```
 
 ## Running Tests
