@@ -206,20 +206,20 @@ Elasticsearch security is turned off in the docker-compose and Kubernetes config
 
 ## Benchmark Results
 
-10,000 log entries sent via gRPC with 50 concurrent clients against a local docker-compose stack.
+10,000 log entries sent via gRPC with 50 concurrent clients against the full local docker-compose stack, including the Elasticsearch indexer.
 
 | Metric | Value |
 |--------|-------|
 | Total requests | 10,000 |
 | Concurrency | 50 |
 | Errors | 0 |
-| Throughput | **3,178 req/s** |
-| Mean latency | 15.67 ms |
-| p50 | 14.19 ms |
-| p95 | 16.75 ms |
-| p99 | 54.13 ms |
-| Min | 6.82 ms |
-| Max | 293.66 ms |
+| Throughput | **3,486 req/s** |
+| Mean latency | 14.28 ms |
+| p50 | 13.68 ms |
+| p95 | 15.69 ms |
+| p99 | 52.46 ms |
+| Min | 2.96 ms |
+| Max | 119.16 ms |
 
 Run the benchmark yourself:
 ```sh
@@ -279,6 +279,8 @@ claude mcp add log-aggregator -e ES_URL=http://localhost:9200 '--' C:\path\to\lo
 The quotes matter: PowerShell removes a bare `--` when `claude` is a `.ps1` script (as with npm installs), so `claude` never sees where its own options end.
 
 Run `claude mcp list` to check that it connected.
+
+![Claude Code using the MCP server to find which services logged the most errors](docs/mcp-demo.png)
 
 **Example prompts**
 - "Which services logged the most errors in the last hour?"
