@@ -85,6 +85,44 @@ services:
       API_PORT: "8080"
     restart: on-failure
 
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      xpack.security.http.ssl.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 40s
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+
+  indexer:
+    build:
+      context: .
+      dockerfile: Dockerfile.indexer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    ports:
+      - "8082:8082"
+    environment:
+      KAFKA_BROKER: kafka:29092
+      KAFKA_TOPIC: logs
+      KAFKA_GROUP: log-indexer
+      ES_ADDRESSES: http://elasticsearch:9200
+      ES_INDEX: logs
+      API_PORT: "8082"
+    restart: on-failure
+
   prometheus:
     image: prom/prometheus:v2.52.0
     volumes:
@@ -94,3 +132,7 @@ services:
     depends_on:
       - api
       - consumer
+      - indexer
+
+volumes:
+  es-data:
