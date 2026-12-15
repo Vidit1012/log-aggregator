@@ -28,6 +28,11 @@ type LogEntry struct {
 	Timestamp   time.Time `json:"timestamp"`
 }
 
+const (
+	bulkTimeout     = 30 * time.Second // per write attempt, so a hung Elasticsearch also triggers a retry
+	maxRetryBackoff = 10 * time.Second
+)
+
 func getEnv(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -130,7 +135,8 @@ func main() {
 
 // runIndexLoop consumes from Kafka, batching entries until batchSize is
 // reached or flushInterval elapses, then bulk-indexes the batch into
-// Elasticsearch and commits the corresponding Kafka offsets.
+// Elasticsearch and commits the corresponding Kafka offsets. A failed write is
+// retried until it succeeds, so offsets never move past unindexed logs.
 func runIndexLoop(ctx context.Context, reader *kafka.Reader, es *elasticsearch.Client, indexName string, batchSize int, flushInterval time.Duration) {
 	batch := make([]LogEntry, 0, batchSize)
 	batchMsgs := make([]kafka.Message, 0, batchSize)
@@ -139,16 +145,30 @@ func runIndexLoop(ctx context.Context, reader *kafka.Reader, es *elasticsearch.C
 		if len(batch) == 0 {
 			return
 		}
-		start := time.Now()
-		indexed, failed, err := bulkIndex(ctx, es, indexName, batch)
-		indexingLatency.Observe(time.Since(start).Seconds())
-		bulkBatchSize.Observe(float64(len(batch)))
-		docsIndexedTotal.Add(float64(indexed))
-		docsFailedTotal.Add(float64(failed))
+		for backoff := time.Second; ; backoff = min(backoff*2, maxRetryBackoff) {
+			start := time.Now()
+			bulkCtx, bulkCancel := context.WithTimeout(ctx, bulkTimeout)
+			indexed, failed, err := bulkIndex(bulkCtx, es, indexName, batch)
+			bulkCancel()
+			indexingLatency.Observe(time.Since(start).Seconds())
+			bulkBatchSize.Observe(float64(len(batch)))
+			if err == nil {
+				docsIndexedTotal.Add(float64(indexed))
+				docsFailedTotal.Add(float64(failed))
+				break
+			}
+			if ctx.Err() != nil {
+				return // shutting down: offsets stay uncommitted, so the batch is re-read on restart
+			}
+			log.Printf("bulk index failed, retrying %d logs in %s: %v", len(batch), backoff, err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+		}
 
-		if err != nil {
-			log.Printf("bulk index error: %v", err)
-		} else if err := reader.CommitMessages(ctx, batchMsgs...); err != nil {
+		if err := reader.CommitMessages(ctx, batchMsgs...); err != nil {
 			log.Printf("commit error: %v", err)
 		}
 

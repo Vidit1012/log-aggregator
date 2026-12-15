@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 	"time"
 
@@ -64,7 +65,9 @@ func ensureIndex(ctx context.Context, es *elasticsearch.Client, indexName string
 }
 
 // bulkIndex sends a batch of log entries to Elasticsearch using the _bulk API.
-// It returns the number of successfully indexed documents and the number of failures.
+// It returns the number of documents indexed and the number permanently rejected.
+// A non-nil error means the batch should be retried; that is safe because the log
+// ID is the document ID.
 func bulkIndex(ctx context.Context, es *elasticsearch.Client, indexName string, entries []LogEntry) (indexed, failed int, err error) {
 	if len(entries) == 0 {
 		return 0, 0, nil
@@ -112,7 +115,8 @@ func bulkIndex(ctx context.Context, es *elasticsearch.Client, indexName string, 
 		Errors bool `json:"errors"`
 		Items  []struct {
 			Index struct {
-				Status int `json:"status"`
+				Status int             `json:"status"`
+				Error  json.RawMessage `json:"error"`
 			} `json:"index"`
 		} `json:"items"`
 	}
@@ -121,10 +125,15 @@ func bulkIndex(ctx context.Context, es *elasticsearch.Client, indexName string, 
 	}
 
 	for _, item := range result.Items {
-		if item.Index.Status >= 200 && item.Index.Status < 300 {
+		status := item.Index.Status
+		switch {
+		case status >= 200 && status < 300:
 			indexed++
-		} else {
+		case status == 429 || status >= 500: // overloaded or unavailable: worth retrying
+			return 0, len(entries), fmt.Errorf("bulk item failed with status %d: %s", status, item.Index.Error)
+		default: // bad document: retrying cannot help and would block every later log
 			failed++
+			log.Printf("document rejected with status %d: %s", status, item.Index.Error)
 		}
 	}
 	return indexed, failed, nil
